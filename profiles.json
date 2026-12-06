@@ -8,32 +8,45 @@
   },
   "profiles": {
     "piwotworki": {
-      "hostRepoRoot": "/mnt/nas_ssd/quick_access_for_pc/hermes/piwotworki",
+      "hostRepoRoot": "/mnt/nas_ssd/quick_access_for_pc/hermes/piwotworki-priv",
+      "user": "950:950",
+      "kvm": true,
       "image": "piwotworki-dev:latest",
       "allowedExecutables": [
         "npm",
         "npx",
         "node",
         "git",
-        "jest"
+        "jest",
+        "java",
+        "adb",
+        "emulator",
+        "sdkmanager",
+        "avdmanager"
       ],
       "mounts": [
         {
           "sourceFromShared": "hostWorkspaceRoot",
-          "target": "/workspace/piwotworki",
+          "target": "/workspaces",
           "readOnly": false
+        },
+        {
+          "sourceFromProfile": "hostRepoRoot",
+          "target": "/workspace/piwotworki",
+          "readOnly": true
         }
       ],
       "env": {
-        "NODE_ENV": "development"
+        "NODE_ENV": "development",
+        "ANDROID_HOME": "/opt/android-sdk"
       },
       "command": [
         "sleep",
         "infinity"
       ],
       "resources": {
-        "memory": "4g",
-        "cpus": 2
+        "memory": "8g",
+        "cpus": 4
       }
     },
     "godot-td,tower-defense,poke-defense-godot": {

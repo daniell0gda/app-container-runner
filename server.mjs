@@ -10,6 +10,8 @@ import { approvedImages, ensureLocalImage, imageAllowed } from "./worker-image.m
 import { composeCli, createServiceStacks, secretDescriptions, secretNames } from "./workspace-compose.mjs";
 import { commandEnv } from "./command-env.mjs";
 import { loadProfileStore } from "./profile-store.mjs";
+import { validateWorkerKvmProfiles, workerKvmOptions } from "./worker-kvm.mjs";
+import { ensureWorkerContainer } from "./worker-container.mjs";
 
 const app = express();
 const socketPath = process.env.DOCKER_SOCKET || "/var/run/docker.sock";
@@ -308,73 +310,45 @@ function resolveWorkerImage(profile, requested) {
   return { image, approved };
 }
 
-function containerImageRef(info) {
-  return info?.Config?.Image || info?.Image || "";
-}
-
 async function ensureWorker(project, identifier, profile, requestedImage) {
+  const kvmOptions = workerKvmOptions(profile, process.env);
   const { image, approved } = resolveWorkerImage(profile, requestedImage);
   await ensureLocalImage(docker, image, { pullIfMissing: approved });
 
   const found = await listManagedWorkers(project, identifier, image);
-  let info = found[0];
-
-  if (info) {
-    const container = docker.getContainer(info.Id);
-    info = await container.inspect();
-    const current = containerImageRef(info);
-    if (current && current !== image) {
-      // Per-issue image from .ai/config.yaml changed: recreate the worker.
-      try {
-        if (info.State?.Running) await container.stop({ t: 10 });
-      } catch {
-        /* best-effort */
-      }
-      await container.remove({ force: true });
-      info = undefined;
-    } else if (!info.State.Running) {
-      await container.start();
-      info = await container.inspect();
+  const createOptions = {
+    name: workerName(project, identifier, image),
+    Image: image,
+    Cmd: profile.command,
+    Entrypoint: profile.entrypoint,
+    Env: Object.entries(profile.env || {}).map(
+      ([key, value]) => `${key}=${value}`
+    ),
+    Labels: {
+      [shared.managedLabel]: shared.managedLabelValue,
+      "ai.runner.project": project,
+      "ai.runner.workspace": identifier,
+      "ai.runner.image": image
+    },
+    HostConfig: {
+      ...resourceOptions(profile.resources),
+      ...workerDns,
+      ...workerNetworkOptions(profile.network),
+      ...kvmOptions,
+      Privileged: false,
+      // docker-init as PID 1 passes SIGTERM on to the profile's command. As PID
+      // 1 itself, `sleep infinity` ignores it, so every stop sat out the full
+      // 10 s timeout before the kill.
+      Init: true,
+      Binds: profileMounts(profile)
     }
+  };
+  // Prefer profile.user (e.g. "950:950") so workers match Hermes UID/GID.
+  // Falls back to the image USER when omitted.
+  if (typeof profile.user === "string" && profile.user.trim()) {
+    createOptions.User = profile.user.trim();
   }
-
-  if (!info) {
-    const createOptions = {
-      name: workerName(project, identifier, image),
-      Image: image,
-      Cmd: profile.command,
-      Entrypoint: profile.entrypoint,
-      Env: Object.entries(profile.env || {}).map(
-        ([key, value]) => `${key}=${value}`
-      ),
-      Labels: {
-        [shared.managedLabel]: shared.managedLabelValue,
-        "ai.runner.project": project,
-        "ai.runner.workspace": identifier,
-        "ai.runner.image": image
-      },
-      HostConfig: {
-        ...resourceOptions(profile.resources),
-        ...workerDns,
-        ...workerNetworkOptions(profile.network),
-        // docker-init as PID 1 passes SIGTERM on to the profile's command. As PID
-        // 1 itself, `sleep infinity` ignores it, so every stop sat out the full
-        // 10 s timeout before the kill.
-        Init: true,
-        Binds: profileMounts(profile)
-      }
-    };
-    // Prefer profile.user (e.g. "950:950") so workers match Hermes UID/GID.
-    // Falls back to the image USER when omitted.
-    if (typeof profile.user === "string" && profile.user.trim()) {
-      createOptions.User = profile.user.trim();
-    }
-    const container = await docker.createContainer(createOptions);
-
-    await container.start();
-    info = await container.inspect();
-  }
-
+  const info = await ensureWorkerContainer(docker, found[0], createOptions, kvmOptions);
   return workerResult(info, project, identifier, image);
 }
 
@@ -648,6 +622,7 @@ async function clearTimedOutWorker(project, identifier, worker) {
 
 async function loadProfiles() {
   const store = await loadProfileStore({ profilesFile, profilesDir, hostWorkspaceRoot });
+  validateWorkerKvmProfiles(store.profiles, process.env);
   shared = store.shared;
   profiles = store.profiles;
   console.log(`loaded ${Object.keys(profiles).length} profile names from ${store.sources.join(" and ")}`);

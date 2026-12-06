@@ -21,11 +21,34 @@ if [[ ! -d "${WORKSPACE_ROOT}" ]]; then
   exit 1
 fi
 
+# This script runs on the Docker host. Detect the profiles baked by the build
+# below; never infer host KVM availability from inside the runner container.
+KVM_ENABLED=$(python3 -c '
+import json
+with open("profiles.json", encoding="utf-8") as source:
+    profiles = json.load(source)["profiles"]
+print("true" if any(profile.get("kvm") is True for profile in profiles.values()) else "false")
+')
+KVM_ENV=()
+if [[ "${KVM_ENABLED}" == "true" ]]; then
+  if [[ ! -c /dev/kvm ]]; then
+    echo "KVM is enabled in profiles.json but the Docker host has no character device /dev/kvm. Enable host KVM before recreating the runner." >&2
+    exit 1
+  fi
+  KVM_GID=$(stat -c '%g' /dev/kvm)
+  if [[ ! "${KVM_GID}" =~ ^[1-9][0-9]*$ ]] || (( KVM_GID > 4294967294 )); then
+    echo "The Docker host /dev/kvm must have a non-root numeric group (1..4294967294); refusing KVM worker access." >&2
+    exit 1
+  fi
+  KVM_ENV=(-e "RUNNER_KVM_GID=${KVM_GID}")
+fi
+
+sudo docker build -t "${IMAGE}" .
+
 if sudo docker ps -a --format '{{.Names}}' | grep -qx "${NAME}"; then
   sudo docker rm -f "${NAME}" >/dev/null
 fi
 
-sudo docker build -t "${IMAGE}" .
 
 sudo docker run -d \
   --name "${NAME}" \
@@ -33,6 +56,7 @@ sudo docker run -d \
   --group-add "$DOCKER_GID" \
   -e RUNNER_TOKEN="${TOKEN}" \
   -e DOCKER_SOCKET="${DOCKER_SOCKET}" \
+  "${KVM_ENV[@]}" \
   -e ARTIFACT_ROOT=/workspace/workspaces \
   -v "${DOCKER_SOCKET}:${DOCKER_SOCKET}" \
   -v "${WORKSPACE_ROOT}:/workspace/workspaces:ro" \

@@ -160,6 +160,96 @@ The image contains the repository's `profiles/` folder; the mount above replaces
 
 Only the runner gets the Docker socket. Profile mount sources are host paths interpreted by the Docker engine. The Docker daemon does the pulling, so it needs to reach the registry and trust it; the runner passes no registry credentials. A pull happens inside the `/workers/ensure` or `/run` call that needs the image, so the first call for a large image can outlast a caller's own timeout — the pull still completes and the next call finds the image.
 
+## Piwotworki Android / KVM operator rollout
+
+Only the operator profile may enable `"kvm": true`. It grants precisely
+`/dev/kvm` -> `/dev/kvm` with `rw` (no `m`) and a single supplementary numeric
+host group. Workers are never privileged. An omitted or false `kvm` adds neither
+devices nor groups. There are no new HTTP request fields and Compose services
+still cannot set `devices`, `privileged`, or `group_add`.
+
+`run_runner.sh` must run **on the local Docker host**, from the runner checkout,
+with Python 3 available to read `profiles.json`. Before replacing the runner it
+checks for the host character device `/dev/kvm` only when any baked-in profile
+has `kvm: true`, reads `stat -c '%g' /dev/kvm`, and passes the non-secret result as
+`RUNNER_KVM_GID`. The GID must be a canonical decimal number from 1 to 4294967294;
+root group 0, group names, missing values and malformed values are refused. Do
+not guess a KVM group number or take it from a container's `/dev/kvm`.
+The runner itself receives **no** KVM device or KVM supplementary group, only its
+existing Docker-socket group. For another operator-managed local-host launcher,
+perform the same host character-device check and pass the host-derived
+`RUNNER_KVM_GID` explicitly. Remote Docker hosts require their operator to derive
+the value on that actual host, not on the client.
+
+All profiles are validated at startup and again before worker ensure. Arbitrary
+profile `devices`, `groupAdd`, `privileged`, `HostConfig` and `kvmGroup` settings
+(and their Docker API spellings) are rejected rather than ignored. The only
+supported device selector is the boolean `kvm`. A worker whose inspected device,
+permissions or group differs from the profile is refused before reuse/restart,
+even if its image changed. This includes an older worker without KVM, a changed
+host GID, a privileged worker, and a worker retaining KVM after it is disabled.
+The error instructs the caller to release the workspace with `remove: true`,
+then ensure it again. There is no automatic stale-worker replacement for these
+hardware changes.
+
+The Piwotworki path contract is:
+
+| View | Path / purpose |
+|---|---|
+| Main application checkout on host | `/mnt/nas_ssd/quick_access_for_pc/hermes/piwotworki-priv` |
+| Shared issue worktrees on host | `/mnt/nas_ssd/quick_access_for_pc/hermes/git-workspaces` |
+| Issue worktrees in worker | `/workspaces` (read/write), matching `defaultWorkerWorkspaceRoot` |
+| Parent repository in worker | `/workspace/piwotworki` (read-only; linked-worktree metadata) |
+| Runner checkout on host | `/mnt/nas_ssd/quick_access_for_pc/hermes/tools/app-containers-runner/runner` |
+| Runner checkout in Hermes | `/tools/app-containers-runner/runner` |
+
+Piwotworki keeps image `piwotworki-dev:latest`, runs as `950:950`, and has 8 GiB
+memory / 4 CPUs. Its minimal profile environment adds only
+`ANDROID_HOME=/opt/android-sdk` to `NODE_ENV=development`. The approved Android
+image must supply SDK tools on `PATH` (`platform-tools`, `emulator`, and
+`cmdline-tools/latest/bin`) and its own JDK configuration. For a Temurin-based
+image the JDK normally uses `/opt/java/openjdk`; **do not duplicate or override
+`JAVA_HOME` in the runner profile**. Keep SDK/JDK paths aligned with the actual
+app Dockerfile. Shell wrappers remain disallowed; the application's Node adapter
+may spawn the required Android binaries internally.
+
+Operator sequence, after reviewing both the app image and runner changes:
+
+```bash
+# The approved app-image revision for this rollout is in the issue worktree.
+sudo docker build --build-arg ACCEPT_ANDROID_LICENSES=true --tag piwotworki-dev:latest \
+  /mnt/nas_ssd/quick_access_for_pc/hermes/git-workspaces/piwotworki/issue-android-emulator-worker
+
+cd /mnt/nas_ssd/quick_access_for_pc/hermes/tools/app-containers-runner/runner
+sudo docker build --tag app-containers-runner .
+# Supply RUNNER_TOKEN via your existing secret-management method; never paste it.
+./run_runner.sh
+```
+
+The launcher rebuilds the runner image as well. If the app image has instead
+been promoted to the main checkout, build the same tag from
+`/mnt/nas_ssd/quick_access_for_pc/hermes/piwotworki-priv`.
+Release any pre-change Piwotworki worker using the approved runner API with
+`remove: true`, then verify through `run_project_cmd` for project `piwotworki`,
+workspace `piwotworki/issue-android-emulator-worker`: first `node --version`, then
+`java -version`, `adb version`, and `emulator -accel-check`. A successful ensure
+is not proof of working acceleration or of emulator boot. Do not mark the
+rollout active until real version, acceleration and application checks succeed.
+
+The focused regression entrypoint is
+`node --test worker-kvm.test.mjs worker-container.test.mjs`, to be run only through
+an approved project runner with this checkout available and the pinned Node
+24.18.0-or-newer toolchain, not host Node or another project's profile.
+
+Known existing deployment blockers: the old Piwotworki mount at
+`/workspace/piwotworki` cannot satisfy `/run`'s `/workspaces/...` working directory
+and can fail before the executable starts (exit 126). The corrected profile
+needs a rebuilt/recreated runner **and** fresh worker. The old runner image also
+lacks the Docker CLI used by Compose teardown; release can return
+`spawn docker ENOENT` after the worker was already removed. The updated image
+installs Docker CLI and Compose clients. Read `/workers` for the exact workspace
+before reporting cleanup state, and verify release again after rebuilding.
+
 ## API
 
 All endpoints except `/health` require `Authorization: Bearer $RUNNER_TOKEN`.
